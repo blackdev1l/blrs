@@ -58,6 +58,14 @@ const MAX_MIRROR_REDIRECTS: usize = 5;
 /// budget and by [`REFUSAL_DRAIN_TIMEOUT`].
 const REFUSAL_DRAIN_BYTES: u64 = 256 * 1024 * 1024;
 
+/// Bytes a refusal reads from a caller that could not have uploaded anyway.
+///
+/// Big enough for the small bodies that come with a `411` or a `415`, so those
+/// stay readable to everyone, and small enough that a flood of refused uploads
+/// costs a stranger little: an unauthenticated caller must not be able to make
+/// the server read 256 MiB a request.
+const STRANGER_DRAIN_BYTES: u64 = 64 * 1024;
+
 /// How long a refusal spends draining a body before answering anyway.
 const REFUSAL_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
@@ -291,32 +299,28 @@ fn is_media(mime: &MimeType) -> bool {
         || mime.is_hls_playlist()
 }
 
-/// Answers `err` after draining `body` when this caller earns a readable
-/// refusal.
+/// Answers `err` after draining `body` up to `budget` bytes.
 ///
 /// Body-draining refusals keep the connection healthy so a reverse proxy relays
 /// the real status instead of failing the request itself; see
-/// [`REFUSAL_DRAIN_BYTES`] for why this is worth the bandwidth. A caller that
-/// would not have been allowed to upload does not earn it: otherwise an
-/// unauthenticated flood of refused uploads could make the server read and
-/// discard 256 MiB a request, which is exactly the work this server does not
-/// have to do for a stranger.
-async fn refuse(drain: bool, body: Body, err: HttpError) -> Result<Response, HttpError> {
-    if drain {
-        drain_body(body).await;
-    }
+/// [`REFUSAL_DRAIN_BYTES`] for why this is worth the bandwidth. The budget is
+/// what keeps this from being an amplification: [`REFUSAL_DRAIN_BYTES`] for a
+/// caller that could have uploaded, [`STRANGER_DRAIN_BYTES`] for one that could
+/// not.
+async fn refuse(budget: u64, body: Body, err: HttpError) -> Result<Response, HttpError> {
+    drain_body(body, budget).await;
     Err(err)
 }
 
 /// Reads `body` to the end, discarding it, and never fails.
 ///
-/// Stops at [`REFUSAL_DRAIN_BYTES`] or after [`REFUSAL_DRAIN_TIMEOUT`], because
-/// a client that keeps sending after a refusal must not pin a task indefinitely.
-/// A body error or a truncated body ends the drain too: the refusal is still the
+/// Stops at `budget` bytes or after [`REFUSAL_DRAIN_TIMEOUT`], because a client
+/// that keeps sending after a refusal must not pin a task indefinitely. A body
+/// error or a truncated body ends the drain too: the refusal is still the
 /// answer, and the connection is already beyond repair.
-async fn drain_body(body: Body) {
+async fn drain_body(body: Body, budget: u64) {
     let drain = async {
-        let mut remaining = REFUSAL_DRAIN_BYTES;
+        let mut remaining = budget;
         let mut empty = 0u32;
         let mut stream = body.into_data_stream();
         while remaining > 0 {
@@ -544,14 +548,16 @@ async fn store_upload(
 ) -> Result<Response, HttpError> {
     // Validate the cheap declarations first so a refusal does not depend on the
     // request being authenticated. The token is verified from headers alone, so
-    // it is evaluated here only to decide whether this caller earns a readable
-    // refusal (see [`refuse`]); the refusals below still come before the 401, so
-    // what a request is refused *for* never depends on its auth. The auth
-    // failure itself, and the 411 for a body with no declared length, are the
-    // cheap answers: neither drains.
+    // it is evaluated here only to size the drain a refusal is allowed (see
+    // [`refuse`]); the refusals below still come before the 401, so what a
+    // request is refused *for* never depends on its auth.
     let declared = declared_hash(&headers)?;
     let authorization = authorize_declared(&state, &headers, action, declared.as_ref());
-    let drain = authorization.is_ok();
+    let drain = if authorization.is_ok() {
+        REFUSAL_DRAIN_BYTES
+    } else {
+        STRANGER_DRAIN_BYTES
+    };
 
     let length = match content_length(&headers) {
         Ok(length) => length,
