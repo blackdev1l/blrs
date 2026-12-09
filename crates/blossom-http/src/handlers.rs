@@ -14,7 +14,7 @@ use axum::http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use futures_util::{Stream, TryStreamExt};
+use futures_util::{Stream, StreamExt, TryStreamExt};
 use tokio::io::AsyncRead;
 use tokio_util::io::{ReaderStream, StreamReader};
 use url::Url;
@@ -46,6 +46,20 @@ const DEFAULT_LIST_LIMIT: u32 = 100;
 
 /// Maximum redirect hops followed while mirroring.
 const MAX_MIRROR_REDIRECTS: usize = 5;
+
+/// Bytes a refusal is willing to read and discard from the request body.
+///
+/// Refusing before the body has been read makes hyper close the connection with
+/// unread bytes still arriving, and a reverse proxy in front (Caddy 2.6 was
+/// observed) turns that into `502 Bad Gateway` - so the client only ever sees an
+/// opaque 502 and never learns the blob was too large. Draining first keeps the
+/// connection healthy and the response relayed. The cost is bandwidth on an
+/// upload that is refused anyway, which is why it is bounded twice: by this byte
+/// budget and by [`REFUSAL_DRAIN_TIMEOUT`].
+const REFUSAL_DRAIN_BYTES: u64 = 256 * 1024 * 1024;
+
+/// How long a refusal spends draining a body before answering anyway.
+const REFUSAL_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
 const X_SHA_256: HeaderName = HeaderName::from_static("x-sha-256");
 const X_CONTENT_TYPE: HeaderName = HeaderName::from_static("x-content-type");
@@ -264,7 +278,44 @@ fn mime_blocked(state: &AppState, mime: &MimeType) -> bool {
 }
 
 fn is_media(mime: &MimeType) -> bool {
-    mime.as_str().starts_with("image/") || mime.as_str().starts_with("video/")
+    // BUD-05 leaves the accepted set to the server. An HLS publish is a playlist
+    // (`application/vnd.apple.mpegurl`, not `video/*`), audio tracks, and video
+    // segments, so all four have to pass or the publish cannot be stored.
+    let essence = mime.as_str();
+    essence.starts_with("image/")
+        || essence.starts_with("video/")
+        || essence.starts_with("audio/")
+        || mime.is_hls_playlist()
+}
+
+/// Answers `err` after draining `body`.
+///
+/// Body-draining refusals keep the connection healthy so a reverse proxy relays
+/// the real status instead of failing the request itself; see
+/// [`REFUSAL_DRAIN_BYTES`] for why this is worth the bandwidth.
+async fn refuse(body: Body, err: HttpError) -> Result<Response, HttpError> {
+    drain_body(body).await;
+    Err(err)
+}
+
+/// Reads `body` to the end, discarding it, and never fails.
+///
+/// Stops at [`REFUSAL_DRAIN_BYTES`] or after [`REFUSAL_DRAIN_TIMEOUT`], because
+/// a client that keeps sending after a refusal must not pin a task indefinitely.
+/// A body error or a truncated body ends the drain too: the refusal is still the
+/// answer, and the connection is already beyond repair.
+async fn drain_body(body: Body) {
+    let drain = async {
+        let mut remaining = REFUSAL_DRAIN_BYTES;
+        let mut stream = body.into_data_stream();
+        while remaining > 0 {
+            match stream.next().await {
+                Some(Ok(chunk)) => remaining = remaining.saturating_sub(chunk.len() as u64),
+                Some(Err(_)) | None => return,
+            }
+        }
+    };
+    let _ = tokio::time::timeout(REFUSAL_DRAIN_TIMEOUT, drain).await;
 }
 
 /// The descriptor for a stored blob.
@@ -445,7 +496,7 @@ pub async fn put_upload(
 /// The server owns the optimisation policy (BUD-05). This server currently
 /// stores the media bytes unmodified - a documented no-op optimiser - so the
 /// endpoint is an upload that additionally refuses anything that is not
-/// `image/*` or `video/*`.
+/// `image/*`, `video/*`, `audio/*`, or an HLS playlist media type.
 pub async fn put_media(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -470,24 +521,38 @@ async fn store_upload(
     require_media: bool,
 ) -> Result<Response, HttpError> {
     // Validate the cheap declarations first so a refusal does not depend on the
-    // request being authenticated.
-    let length = content_length(&headers)?;
+    // request being authenticated. Every refusal here drains the body (see
+    // [`REFUSAL_DRAIN_BYTES`]) so the status survives a reverse proxy, including
+    // the 411 for a body with no declared length; the auth failures below do
+    // not, so an unauthenticated caller stays cheap.
+    let length = match content_length(&headers) {
+        Ok(length) => length,
+        Err(err) => return refuse(body, err).await,
+    };
     if length > state.config.max_blob_size {
-        return Err(HttpError::payload_too_large(
-            "Blob exceeds the maximum allowed size",
-        ));
+        return refuse(
+            body,
+            HttpError::payload_too_large("Blob exceeds the maximum allowed size"),
+        )
+        .await;
     }
     let mime = header_mime(&headers, header::CONTENT_TYPE);
     let resolved_mime = mime.clone().unwrap_or_else(MimeType::octet_stream);
     if require_media && !is_media(&resolved_mime) {
-        return Err(HttpError::unsupported_media_type(
-            "Only image/* and video/* media is accepted",
-        ));
+        return refuse(
+            body,
+            HttpError::unsupported_media_type(
+                "Only image/*, video/*, audio/* and HLS playlist media is accepted",
+            ),
+        )
+        .await;
     }
     if mime_blocked(&state, &resolved_mime) {
-        return Err(HttpError::unsupported_media_type(
-            "Blob MIME type is blocked by server policy",
-        ));
+        return refuse(
+            body,
+            HttpError::unsupported_media_type("Blob MIME type is blocked by server policy"),
+        )
+        .await;
     }
 
     let declared = declared_hash(&headers)?;
@@ -566,7 +631,7 @@ async fn preflight(
     let mime = declared_mime(&headers);
     if require_media && !is_media(&mime) {
         return Err(HttpError::unsupported_media_type(
-            "Only image/* and video/* media is accepted",
+            "Only image/*, video/*, audio/* and HLS playlist media is accepted",
         ));
     }
     if mime_blocked(&state, &mime) {

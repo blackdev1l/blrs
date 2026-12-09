@@ -518,6 +518,8 @@ async fn upload_rejections_map_to_411_413_and_415() {
     config.max_blob_size = 16;
     let (state, _dir) = harness(config).await;
 
+    // `b"hello"` is a body the client already started sending with no declared
+    // length, so this case covers the 411 draining it too.
     let (status, headers, _) = send(
         &state,
         request_without_content_length(
@@ -531,29 +533,57 @@ async fn upload_rejections_map_to_411_413_and_415() {
     assert_eq!(status, StatusCode::LENGTH_REQUIRED);
     assert!(!header(&headers, "x-reason").is_empty());
 
-    let (status, _, _) = send(
+    // The body is real here, not empty: the refusal drains it before answering
+    // so a proxied client sees the status instead of a dropped connection.
+    let (status, headers, _) = send(
         &state,
         request(
             "PUT",
             "/upload",
             &[("content-type", "text/plain")],
-            vec![b'a'; 64],
+            vec![b'a'; 4096],
         ),
     )
     .await;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert!(!header(&headers, "x-reason").is_empty());
 
-    let (status, _, _) = send(
+    let (status, headers, _) = send(
         &state,
         request(
             "PUT",
             "/upload",
             &[("content-type", "text/x-blocked")],
-            b"hello".to_vec(),
+            b"blocked".to_vec(),
         ),
     )
     .await;
     assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    assert!(!header(&headers, "x-reason").is_empty());
+}
+
+#[tokio::test]
+async fn oversized_upload_with_a_body_still_answers_413_with_a_reason() {
+    let mut config = base_config();
+    config.max_blob_size = 16;
+    config.auth = AuthPolicy::for_mode(AuthMode::None);
+    let (state, _dir) = harness(config).await;
+
+    // A proxied client only learns why its video was refused if the refusal is
+    // relayed, which needs the request body consumed first.
+    let (status, headers, _) = send(
+        &state,
+        request(
+            "PUT",
+            "/upload",
+            &[("content-type", "video/mp4")],
+            vec![b'v'; 8192],
+        ),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert!(!header(&headers, "x-reason").is_empty());
 }
 
 // ---------------------------------------------------------------------------
@@ -970,7 +1000,7 @@ async fn disabled_endpoints_are_404() {
 async fn media_rejects_non_image_or_video_types() {
     let (state, _dir) = harness(base_config()).await;
 
-    let (status, _, _) = send(
+    let (status, headers, _) = send(
         &state,
         request(
             "PUT",
@@ -981,6 +1011,50 @@ async fn media_rejects_non_image_or_video_types() {
     )
     .await;
     assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    assert!(!header(&headers, "x-reason").is_empty());
+}
+
+#[tokio::test]
+async fn media_accepts_hls_playlists_and_transport_streams() {
+    let (state, _dir) = harness(base_config()).await;
+    let signer = Signer::new(1);
+
+    // An HLS publish is a playlist (`application/*`) plus MPEG-TS segments
+    // (`video/*`). Both must be storable, and both must get a real extension in
+    // the descriptor URL: a `.bin` URL loses the media on the client.
+    for (mime, extension, body) in [
+        (
+            "application/vnd.apple.mpegurl",
+            ".m3u8",
+            b"#EXTM3U\n".to_vec(),
+        ),
+        ("video/mp2t", ".ts", vec![0x47_u8; 188]),
+    ] {
+        let hash = sha256_hex(&body);
+        let auth = signer.token("media", &[("x", &hash), ("server", HOST)]);
+        let (status, _, bytes) = send(
+            &state,
+            request(
+                "PUT",
+                "/media",
+                &[
+                    ("authorization", auth.as_str()),
+                    ("content-type", mime),
+                    ("x-sha-256", hash.as_str()),
+                ],
+                body,
+            ),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::CREATED, "{mime} must be accepted");
+        let descriptor: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(descriptor["type"], mime);
+        assert_eq!(
+            descriptor["url"],
+            format!("https://{HOST}/{hash}{extension}")
+        );
+    }
 }
 
 #[tokio::test]

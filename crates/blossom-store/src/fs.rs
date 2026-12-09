@@ -185,6 +185,44 @@ impl Inner {
         }
     }
 
+    /// Records a more specific MIME type over the `application/octet-stream`
+    /// fallback on an existing row.
+    ///
+    /// The first upload of a hash fixes its row, and that row is what every
+    /// later descriptor repeats: a blob first stored without a usable declared
+    /// type (a mirrored blob, or an upload that sent no `Content-Type`) would
+    /// otherwise answer `application/octet-stream` - and a `.bin` descriptor
+    /// URL, which loses the video - forever, even to a client that does declare
+    /// `video/mp4`. Only a fallback row is upgraded: a specific type is never
+    /// replaced, a fallback candidate never overwrites anything, and only
+    /// `mime` is written, so size, upload time and owner stay canonical.
+    ///
+    /// The caller holds the per-hash lock, so no other put can race this.
+    fn upgrade_mime(
+        &self,
+        hash: &Sha256,
+        existing: BlobMeta,
+        candidate: Option<MimeType>,
+    ) -> Result<BlobMeta, StoreError> {
+        let Some(candidate) = candidate else {
+            return Ok(existing);
+        };
+        if existing.mime.as_str() != MimeType::OCTET_STREAM
+            || candidate.as_str() == MimeType::OCTET_STREAM
+        {
+            return Ok(existing);
+        }
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE blobs SET mime = ?1 WHERE sha256 = ?2",
+            rusqlite::params![candidate.as_str(), hash.to_hex()],
+        )?;
+        Ok(BlobMeta {
+            mime: candidate,
+            ..existing
+        })
+    }
+
     /// The authoritative admission, run while the caller holds the per-hash
     /// lock and the blob file is already in place: refuses a blocked hash or an
     /// insert that would push the committed total over the budget, then inserts
@@ -405,7 +443,16 @@ impl FsBlobStore {
                     // really stored: fall through so the streaming path can
                     // heal it.
                     if is_intact(&self.inner.blob_path(&expected), existing.size).await {
-                        return Ok(PutOutcome::Existed(existing));
+                        // The body is never read on this path, so there are no
+                        // magic bytes to sniff; the declaration is all we have.
+                        let candidate = mime
+                            .clone()
+                            .or_else(|| extension.as_deref().and_then(MimeType::from_extension));
+                        let inner = Arc::clone(&self.inner);
+                        let meta =
+                            blocking(move || inner.upgrade_mime(&expected, existing, candidate))
+                                .await?;
+                        return Ok(PutOutcome::Existed(meta));
                     }
                 }
                 Probe::Absent => {}
@@ -481,14 +528,21 @@ impl FsBlobStore {
         match blocking(move || inner.probe(&hash)).await? {
             Probe::Blocked => return Err(StoreError::Blocked),
             Probe::Existing(existing) => {
-                if is_intact(&dest, existing.size).await {
-                    return Ok(PutOutcome::Existed(existing));
+                if !is_intact(&dest, existing.size).await {
+                    tokio::fs::create_dir_all(&shard).await?;
+                    tokio::fs::rename(&tmp_path, &dest).await?;
+                    guard.disarm();
+                    sync_dir(&shard).await?;
                 }
-                tokio::fs::create_dir_all(&shard).await?;
-                tokio::fs::rename(&tmp_path, &dest).await?;
-                guard.disarm();
-                sync_dir(&shard).await?;
-                return Ok(PutOutcome::Existed(existing));
+                // The streamed head is available here, so the same fallback
+                // order a new blob uses applies to the upgrade.
+                let candidate = mime
+                    .clone()
+                    .or_else(|| MimeType::sniff(&head))
+                    .or_else(|| extension.as_deref().and_then(MimeType::from_extension));
+                let inner = Arc::clone(&self.inner);
+                let meta = blocking(move || inner.upgrade_mime(&hash, existing, candidate)).await?;
+                return Ok(PutOutcome::Existed(meta));
             }
             Probe::Absent => {}
         }
@@ -1594,6 +1648,162 @@ mod tests {
             "a re-upload must not replace the blob file"
         );
         assert_eq!(count_files(&dir.path().join("tmp")), 0);
+    }
+
+    #[tokio::test]
+    async fn reupload_upgrades_a_fallback_mime_from_the_declaration() {
+        let (store, _dir) = open_store(1024).await;
+        let owner = pubkey(0x11);
+        store
+            .put_with_time(
+                body(b"hello world"),
+                PutOptions {
+                    owner: Some(owner.clone()),
+                    ..Default::default()
+                },
+                1_000,
+            )
+            .await
+            .unwrap();
+
+        // The body reader errors if read: the X-SHA-256 fast path must upgrade
+        // the row from the declaration alone.
+        let outcome = store
+            .put(
+                Box::new(FailReader),
+                PutOptions {
+                    expected: Some(hash_of(HELLO_WORLD_HASH)),
+                    mime: Some(MimeType::parse("video/mp4")),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let PutOutcome::Existed(meta) = outcome else {
+            panic!("expected Existed, got {outcome:?}");
+        };
+        assert_eq!(meta.mime.as_str(), "video/mp4");
+
+        let stored = store.meta(&meta.sha256).await.unwrap().unwrap();
+        assert_eq!(stored.mime.as_str(), "video/mp4");
+        assert_eq!(stored.uploaded, 1_000);
+        assert_eq!(stored.owner.as_deref(), Some(owner.as_str()));
+    }
+
+    #[tokio::test]
+    async fn reupload_upgrades_a_fallback_mime_after_streaming() {
+        let (store, _dir) = open_store(1024).await;
+        store
+            .put(body(b"hello world"), PutOptions::default())
+            .await
+            .unwrap();
+
+        // No X-SHA-256: the body is streamed and hashed, and the deduplicated
+        // second put carries the declared type.
+        let outcome = store
+            .put(
+                body(b"hello world"),
+                PutOptions {
+                    mime: Some(MimeType::parse("video/mp4")),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let PutOutcome::Existed(meta) = outcome else {
+            panic!("expected Existed, got {outcome:?}");
+        };
+        assert_eq!(meta.mime.as_str(), "video/mp4");
+        assert_eq!(
+            store
+                .meta(&meta.sha256)
+                .await
+                .unwrap()
+                .unwrap()
+                .mime
+                .as_str(),
+            "video/mp4"
+        );
+    }
+
+    #[tokio::test]
+    async fn mime_upgrade_keeps_size_uploaded_and_owner() {
+        let (store, _dir) = open_store(1024).await;
+        let first_owner = pubkey(0x11);
+        let second_owner = pubkey(0x22);
+        let first = store
+            .put_with_time(
+                body(b"hello world"),
+                PutOptions {
+                    owner: Some(first_owner.clone()),
+                    ..Default::default()
+                },
+                1_000,
+            )
+            .await
+            .unwrap();
+        let PutOutcome::Created(first_meta) = first else {
+            panic!("expected Created, got {first:?}");
+        };
+
+        let second = store
+            .put_with_time(
+                body(b"hello world"),
+                PutOptions {
+                    owner: Some(second_owner),
+                    mime: Some(MimeType::parse("video/mp4")),
+                    ..Default::default()
+                },
+                2_000,
+            )
+            .await
+            .unwrap();
+        let PutOutcome::Existed(meta) = second else {
+            panic!("expected Existed, got {second:?}");
+        };
+
+        assert_eq!(meta.mime.as_str(), "video/mp4");
+        assert_eq!(meta.size, first_meta.size);
+        assert_eq!(meta.uploaded, 1_000);
+        assert_eq!(meta.owner.as_deref(), Some(first_owner.as_str()));
+        assert_eq!(store.meta(&meta.sha256).await.unwrap(), Some(meta));
+    }
+
+    #[tokio::test]
+    async fn reupload_keeps_a_specific_mime() {
+        let (store, _dir) = open_store(1024).await;
+        let png = b"\x89PNG\r\n\x1a\nrest";
+        // Sniffed on the first put, so the row is a specific type, not the
+        // fallback.
+        store.put(body(png), PutOptions::default()).await.unwrap();
+        let hash = {
+            let mut hasher = Sha2::new();
+            hasher.update(png);
+            Sha256::from_bytes(hasher.finalize().into())
+        };
+
+        // Neither dedup path may replace a specific type with the caller's.
+        for expected in [None, Some(hash)] {
+            let outcome = store
+                .put(
+                    body(png),
+                    PutOptions {
+                        expected,
+                        mime: Some(MimeType::parse("video/mp4")),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let PutOutcome::Existed(meta) = outcome else {
+                panic!("expected Existed, got {outcome:?}");
+            };
+            assert_eq!(meta.mime.as_str(), "image/png");
+        }
+        assert_eq!(
+            store.meta(&hash).await.unwrap().unwrap().mime.as_str(),
+            "image/png"
+        );
     }
 
     #[tokio::test]

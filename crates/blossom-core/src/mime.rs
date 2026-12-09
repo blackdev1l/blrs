@@ -46,6 +46,23 @@ impl MimeType {
         infer::get(head).map(|kind| Self::parse(kind.mime_type()))
     }
 
+    /// Whether this is an HLS playlist media type, including the aliases
+    /// clients use for it.
+    ///
+    /// An HLS publish is mostly playlists and MPEG-TS segments, and a playlist
+    /// is `application/*` (or `audio/*`), never `video/*`. Anything that
+    /// decides "is this video?" from the type alone has to know these four
+    /// spellings or it loses the whole publish.
+    pub fn is_hls_playlist(&self) -> bool {
+        matches!(
+            self.0.as_str(),
+            "application/vnd.apple.mpegurl"
+                | "application/x-mpegurl"
+                | "audio/x-mpegurl"
+                | "audio/mpegurl"
+        )
+    }
+
     /// Guesses the MIME type from a filename or a bare extension.
     ///
     /// Accepts `.pdf`, `pdf`, or `photo.png`.
@@ -90,11 +107,22 @@ impl MimeType {
             "audio/flac" => ".flac",
             "audio/aac" => ".aac",
             "audio/webm" => ".weba",
+            "audio/mp4" | "audio/m4a" | "audio/x-m4a" => ".m4a",
+            "audio/opus" => ".opus",
             "video/mp4" => ".mp4",
             "video/webm" => ".webm",
             "video/mpeg" => ".mpeg",
             "video/quicktime" => ".mov",
             "video/x-matroska" => ".mkv",
+            "video/mp2t" => ".ts",
+            "video/iso.segment" => ".m4s",
+            "video/x-msvideo" | "video/avi" => ".avi",
+            "video/3gpp" => ".3gp",
+            "video/3gpp2" => ".3g2",
+            "video/x-m4v" | "video/m4v" => ".m4v",
+            "video/ogg" => ".ogv",
+            "video/x-flv" => ".flv",
+            "video/x-ms-wmv" | "video/wmv" => ".wmv",
             "text/plain" => ".txt",
             "text/html" => ".html",
             "text/css" => ".css",
@@ -105,6 +133,7 @@ impl MimeType {
             "font/woff2" => ".woff2",
             "font/ttf" => ".ttf",
             "font/otf" => ".otf",
+            _ if self.is_hls_playlist() => ".m3u8",
             _ => Self::DEFAULT_EXTENSION,
         }
     }
@@ -222,6 +251,32 @@ mod tests {
         assert_eq!(MimeType::parse("image/jpeg").extension(), ".jpg");
         assert_eq!(MimeType::parse("video/mp4").extension(), ".mp4");
         assert_eq!(MimeType::parse("text/plain").extension(), ".txt");
+        assert_eq!(
+            MimeType::parse("application/vnd.apple.mpegurl").extension(),
+            ".m3u8"
+        );
+        assert_eq!(
+            MimeType::parse("application/x-mpegurl").extension(),
+            ".m3u8"
+        );
+        assert_eq!(MimeType::parse("audio/x-mpegurl").extension(), ".m3u8");
+        assert_eq!(MimeType::parse("audio/mpegurl").extension(), ".m3u8");
+        assert_eq!(MimeType::parse("video/mp2t").extension(), ".ts");
+        assert_eq!(MimeType::parse("video/iso.segment").extension(), ".m4s");
+        assert_eq!(MimeType::parse("video/x-msvideo").extension(), ".avi");
+        assert_eq!(MimeType::parse("video/avi").extension(), ".avi");
+        assert_eq!(MimeType::parse("video/3gpp").extension(), ".3gp");
+        assert_eq!(MimeType::parse("video/3gpp2").extension(), ".3g2");
+        assert_eq!(MimeType::parse("video/x-m4v").extension(), ".m4v");
+        assert_eq!(MimeType::parse("video/m4v").extension(), ".m4v");
+        assert_eq!(MimeType::parse("video/ogg").extension(), ".ogv");
+        assert_eq!(MimeType::parse("video/x-flv").extension(), ".flv");
+        assert_eq!(MimeType::parse("video/x-ms-wmv").extension(), ".wmv");
+        assert_eq!(MimeType::parse("video/wmv").extension(), ".wmv");
+        assert_eq!(MimeType::parse("audio/mp4").extension(), ".m4a");
+        assert_eq!(MimeType::parse("audio/m4a").extension(), ".m4a");
+        assert_eq!(MimeType::parse("audio/x-m4a").extension(), ".m4a");
+        assert_eq!(MimeType::parse("audio/opus").extension(), ".opus");
         assert_eq!(MimeType::octet_stream().extension(), ".bin");
         assert_eq!(MimeType::parse("application/x-made-up").extension(), ".bin");
     }
