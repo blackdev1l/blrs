@@ -70,3 +70,7 @@ ssh -o BatchMode=yes "$TARGET" \
 
 echo "deploy: installed $DEST" >&2
 ssh -o BatchMode=yes "$TARGET" "'$DEST' --version"
+# Replacing the binary leaves the running process on the old code: `Restart=always`
+# only covers an exit. The service is restarted by the operator, not here, because
+# this script never assumes sudo on the host.
+echo "deploy: restart the unit to run the new build (sudo systemctl restart blrs)" >&2
