@@ -6,6 +6,7 @@
 //! the status codes and headers the BUDs specify.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,6 +23,7 @@ use blossom_http::state::Clock;
 use blossom_http::{router, AppState, Config};
 use blossom_store::{DeleteOutcome, FsBlobStore, PutOptions, PutOutcome, StoreConfig};
 use http_body_util::BodyExt;
+use futures_util::StreamExt;
 use secp256k1::Keypair;
 use sha2::{Digest, Sha256 as Sha2};
 use tower::ServiceExt;
@@ -586,6 +588,41 @@ async fn oversized_upload_with_a_body_still_answers_413_with_a_reason() {
     assert!(!header(&headers, "x-reason").is_empty());
 }
 
+#[tokio::test]
+async fn a_refusal_reads_the_request_body_to_the_end() {
+    let mut config = base_config();
+    config.max_blob_size = 16;
+    config.auth = AuthPolicy::for_mode(AuthMode::None);
+    let (state, _dir) = harness(config).await;
+
+    // A `Vec` body cannot show whether the refusal read it; a stream can. The
+    // assertion is that every chunk was pulled, which is exactly what keeps the
+    // connection healthy enough for a reverse proxy to relay the status. Without
+    // the drain this counter stays at zero.
+    let pulled = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&pulled);
+    let stream = futures_util::stream::iter(0..4).map(move |_| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Ok::<_, std::io::Error>(Bytes::from_static(b"0123456789"))
+    });
+    let oversized = Request::builder()
+        .method("PUT")
+        .uri("/upload")
+        .header("content-type", "video/mp4")
+        .header("content-length", "40")
+        .body(Body::from_stream(stream))
+        .unwrap();
+
+    let (status, _, _) = send(&state, oversized).await;
+
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        pulled.load(Ordering::SeqCst),
+        4,
+        "the refusal must drain every chunk of the body"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // HEAD /upload (BUD-06)
 // ---------------------------------------------------------------------------
@@ -997,7 +1034,7 @@ async fn disabled_endpoints_are_404() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn media_rejects_non_image_or_video_types() {
+async fn media_rejects_non_media_types() {
     let (state, _dir) = harness(base_config()).await;
 
     let (status, headers, _) = send(

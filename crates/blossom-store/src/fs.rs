@@ -198,10 +198,17 @@ impl Inner {
     /// `mime` is written, so size, upload time and owner stay canonical.
     ///
     /// The caller holds the per-hash lock, so no other put can race this.
+    ///
+    /// Only the blob's own owner may restate its type. Every later `GET` echoes
+    /// this row as the `Content-Type`, so without that check any caller holding
+    /// a valid upload token could relabel a download-only blob as `text/html`
+    /// and have it served inline from this origin. An ownerless blob has no
+    /// owner to protect, which `None == None` covers.
     fn upgrade_mime(
         &self,
         hash: &Sha256,
         existing: BlobMeta,
+        owner: Option<&str>,
         candidate: Option<MimeType>,
     ) -> Result<BlobMeta, StoreError> {
         let Some(candidate) = candidate else {
@@ -209,14 +216,28 @@ impl Inner {
         };
         if existing.mime.as_str() != MimeType::OCTET_STREAM
             || candidate.as_str() == MimeType::OCTET_STREAM
+            || existing.owner.as_deref() != owner
         {
             return Ok(existing);
         }
         let conn = self.lock();
-        conn.execute(
-            "UPDATE blobs SET mime = ?1 WHERE sha256 = ?2",
-            rusqlite::params![candidate.as_str(), hash.to_hex()],
-        )?;
+        // `mime` is repeated in the predicate so a row another writer has since
+        // made specific keeps it: one process per data directory is the
+        // documented contract, not a guarantee this statement can rely on.
+        let changed = match conn.execute(
+            "UPDATE blobs SET mime = ?1 WHERE sha256 = ?2 AND mime = ?3",
+            rusqlite::params![candidate.as_str(), hash.to_hex(), MimeType::OCTET_STREAM],
+        ) {
+            Ok(changed) => changed,
+            // Metadata only: the bytes are already stored and the row is
+            // readable, so an index failure here must not turn a successful
+            // deduplicated put into an error.
+            Err(_) => return Ok(existing),
+        };
+        if changed == 0 {
+            // The row moved under us: the index is the authority, so repeat it.
+            return Ok(existing);
+        }
         Ok(BlobMeta {
             mime: candidate,
             ..existing
@@ -449,9 +470,15 @@ impl FsBlobStore {
                             .clone()
                             .or_else(|| extension.as_deref().and_then(MimeType::from_extension));
                         let inner = Arc::clone(&self.inner);
-                        let meta =
-                            blocking(move || inner.upgrade_mime(&expected, existing, candidate))
-                                .await?;
+                        let meta = blocking(move || {
+                            inner.upgrade_mime(
+                                &expected,
+                                existing,
+                                owner.as_deref(),
+                                candidate,
+                            )
+                        })
+                        .await?;
                         return Ok(PutOutcome::Existed(meta));
                     }
                 }
@@ -541,7 +568,10 @@ impl FsBlobStore {
                     .or_else(|| MimeType::sniff(&head))
                     .or_else(|| extension.as_deref().and_then(MimeType::from_extension));
                 let inner = Arc::clone(&self.inner);
-                let meta = blocking(move || inner.upgrade_mime(&hash, existing, candidate)).await?;
+                let meta = blocking(move || {
+                    inner.upgrade_mime(&hash, existing, owner.as_deref(), candidate)
+                })
+                .await?;
                 return Ok(PutOutcome::Existed(meta));
             }
             Probe::Absent => {}
@@ -1674,6 +1704,7 @@ mod tests {
                 PutOptions {
                     expected: Some(hash_of(HELLO_WORLD_HASH)),
                     mime: Some(MimeType::parse("video/mp4")),
+                    owner: Some(owner.clone()),
                     ..Default::default()
                 },
             )
@@ -1729,13 +1760,12 @@ mod tests {
     #[tokio::test]
     async fn mime_upgrade_keeps_size_uploaded_and_owner() {
         let (store, _dir) = open_store(1024).await;
-        let first_owner = pubkey(0x11);
-        let second_owner = pubkey(0x22);
+        let owner = pubkey(0x11);
         let first = store
             .put_with_time(
                 body(b"hello world"),
                 PutOptions {
-                    owner: Some(first_owner.clone()),
+                    owner: Some(owner.clone()),
                     ..Default::default()
                 },
                 1_000,
@@ -1750,7 +1780,7 @@ mod tests {
             .put_with_time(
                 body(b"hello world"),
                 PutOptions {
-                    owner: Some(second_owner),
+                    owner: Some(owner.clone()),
                     mime: Some(MimeType::parse("video/mp4")),
                     ..Default::default()
                 },
@@ -1765,8 +1795,48 @@ mod tests {
         assert_eq!(meta.mime.as_str(), "video/mp4");
         assert_eq!(meta.size, first_meta.size);
         assert_eq!(meta.uploaded, 1_000);
-        assert_eq!(meta.owner.as_deref(), Some(first_owner.as_str()));
+        assert_eq!(meta.owner.as_deref(), Some(owner.as_str()));
         assert_eq!(store.meta(&meta.sha256).await.unwrap(), Some(meta));
+    }
+
+    #[tokio::test]
+    async fn another_pubkey_cannot_restate_a_blob_mime() {
+        let (store, _dir) = open_store(1024).await;
+        let owner = pubkey(0x11);
+        let other = pubkey(0x22);
+        store
+            .put_with_time(
+                body(b"hello world"),
+                PutOptions {
+                    owner: Some(owner.clone()),
+                    ..Default::default()
+                },
+                1_000,
+            )
+            .await
+            .unwrap();
+
+        // The row is echoed as the `Content-Type` of every later GET, so a
+        // stranger must not be able to relabel someone else's blob.
+        for requester in [Some(other), None] {
+            let outcome = store
+                .put_with_time(
+                    body(b"hello world"),
+                    PutOptions {
+                        owner: requester,
+                        mime: Some(MimeType::parse("text/html")),
+                        ..Default::default()
+                    },
+                    2_000,
+                )
+                .await
+                .unwrap();
+            let PutOutcome::Existed(meta) = outcome else {
+                panic!("expected Existed, got {outcome:?}");
+            };
+            assert_eq!(meta.mime.as_str(), MimeType::OCTET_STREAM);
+            assert_eq!(meta.owner.as_deref(), Some(owner.as_str()));
+        }
     }
 
     #[tokio::test]

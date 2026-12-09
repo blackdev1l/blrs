@@ -61,6 +61,9 @@ const REFUSAL_DRAIN_BYTES: u64 = 256 * 1024 * 1024;
 /// How long a refusal spends draining a body before answering anyway.
 const REFUSAL_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
+/// Empty body frames a drain tolerates before giving up on the peer.
+const EMPTY_CHUNKS_BEFORE_GIVING_UP: u32 = 1_024;
+
 const X_SHA_256: HeaderName = HeaderName::from_static("x-sha-256");
 const X_CONTENT_TYPE: HeaderName = HeaderName::from_static("x-content-type");
 const X_CONTENT_LENGTH: HeaderName = HeaderName::from_static("x-content-length");
@@ -288,13 +291,20 @@ fn is_media(mime: &MimeType) -> bool {
         || mime.is_hls_playlist()
 }
 
-/// Answers `err` after draining `body`.
+/// Answers `err` after draining `body` when this caller earns a readable
+/// refusal.
 ///
 /// Body-draining refusals keep the connection healthy so a reverse proxy relays
 /// the real status instead of failing the request itself; see
-/// [`REFUSAL_DRAIN_BYTES`] for why this is worth the bandwidth.
-async fn refuse(body: Body, err: HttpError) -> Result<Response, HttpError> {
-    drain_body(body).await;
+/// [`REFUSAL_DRAIN_BYTES`] for why this is worth the bandwidth. A caller that
+/// would not have been allowed to upload does not earn it: otherwise an
+/// unauthenticated flood of refused uploads could make the server read and
+/// discard 256 MiB a request, which is exactly the work this server does not
+/// have to do for a stranger.
+async fn refuse(drain: bool, body: Body, err: HttpError) -> Result<Response, HttpError> {
+    if drain {
+        drain_body(body).await;
+    }
     Err(err)
 }
 
@@ -307,10 +317,22 @@ async fn refuse(body: Body, err: HttpError) -> Result<Response, HttpError> {
 async fn drain_body(body: Body) {
     let drain = async {
         let mut remaining = REFUSAL_DRAIN_BYTES;
+        let mut empty = 0u32;
         let mut stream = body.into_data_stream();
         while remaining > 0 {
             match stream.next().await {
-                Some(Ok(chunk)) => remaining = remaining.saturating_sub(chunk.len() as u64),
+                Some(Ok(chunk)) if chunk.is_empty() => {
+                    // HTTP/2 emitters can hand out empty frames; a peer that sends
+                    // nothing else must not hold this task open for the timeout.
+                    empty += 1;
+                    if empty >= EMPTY_CHUNKS_BEFORE_GIVING_UP {
+                        return;
+                    }
+                }
+                Some(Ok(chunk)) => {
+                    empty = 0;
+                    remaining = remaining.saturating_sub(chunk.len() as u64);
+                }
                 Some(Err(_)) | None => return,
             }
         }
@@ -521,16 +543,23 @@ async fn store_upload(
     require_media: bool,
 ) -> Result<Response, HttpError> {
     // Validate the cheap declarations first so a refusal does not depend on the
-    // request being authenticated. Every refusal here drains the body (see
-    // [`REFUSAL_DRAIN_BYTES`]) so the status survives a reverse proxy, including
-    // the 411 for a body with no declared length; the auth failures below do
-    // not, so an unauthenticated caller stays cheap.
+    // request being authenticated. The token is verified from headers alone, so
+    // it is evaluated here only to decide whether this caller earns a readable
+    // refusal (see [`refuse`]); the refusals below still come before the 401, so
+    // what a request is refused *for* never depends on its auth. The auth
+    // failure itself, and the 411 for a body with no declared length, are the
+    // cheap answers: neither drains.
+    let declared = declared_hash(&headers)?;
+    let authorization = authorize_declared(&state, &headers, action, declared.as_ref());
+    let drain = authorization.is_ok();
+
     let length = match content_length(&headers) {
         Ok(length) => length,
-        Err(err) => return refuse(body, err).await,
+        Err(err) => return refuse(drain, body, err).await,
     };
     if length > state.config.max_blob_size {
         return refuse(
+            drain,
             body,
             HttpError::payload_too_large("Blob exceeds the maximum allowed size"),
         )
@@ -540,6 +569,7 @@ async fn store_upload(
     let resolved_mime = mime.clone().unwrap_or_else(MimeType::octet_stream);
     if require_media && !is_media(&resolved_mime) {
         return refuse(
+            drain,
             body,
             HttpError::unsupported_media_type(
                 "Only image/*, video/*, audio/* and HLS playlist media is accepted",
@@ -549,14 +579,14 @@ async fn store_upload(
     }
     if mime_blocked(&state, &resolved_mime) {
         return refuse(
+            drain,
             body,
             HttpError::unsupported_media_type("Blob MIME type is blocked by server policy"),
         )
         .await;
     }
 
-    let declared = declared_hash(&headers)?;
-    let user = authorize_declared(&state, &headers, action, declared.as_ref())?;
+    let user = authorization?;
 
     let owner = user.map(|user| user.pubkey().to_string());
     let opts = PutOptions {
