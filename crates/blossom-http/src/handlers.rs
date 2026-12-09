@@ -60,11 +60,14 @@ const REFUSAL_DRAIN_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Bytes a refusal reads from a caller that could not have uploaded anyway.
 ///
-/// Big enough for the small bodies that come with a `411` or a `415`, so those
-/// stay readable to everyone, and small enough that a flood of refused uploads
-/// costs a stranger little: an unauthenticated caller must not be able to make
-/// the server read 256 MiB a request.
-const STRANGER_DRAIN_BYTES: u64 = 64 * 1024;
+/// Big enough for the small bodies that come with a `411` or a `415` - and for a
+/// phone video refused for a missing token, which is how a client learns that
+/// its `Authorization` header was the problem instead of seeing a proxy's 502 -
+/// and small enough to stay uninteresting to a flood. Draining is not
+/// amplification in any case: the bytes read are exactly the bytes the client
+/// chose to send, so this bounds how long a refusal keeps reading, not what a
+/// stranger can make the server do.
+const STRANGER_DRAIN_BYTES: u64 = 16 * 1024 * 1024;
 
 /// How long a refusal spends draining a body before answering anyway.
 const REFUSAL_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
@@ -115,7 +118,14 @@ fn authorize(
     let token = match bearer_token(headers) {
         Ok(token) => token,
         Err(err) => {
-            tracing::warn!(action = action.verb(), "authorization header is malformed");
+            // The reason is the whole point: a rejected scheme, alphabet or JSON
+            // body are three different client bugs, and this line used to say
+            // only "malformed". `X-Reason` already carries it to the client.
+            tracing::warn!(
+                action = action.verb(),
+                reason = err.reason.as_deref().unwrap_or(""),
+                "authorization header is malformed"
+            );
             return Err(err);
         }
     };

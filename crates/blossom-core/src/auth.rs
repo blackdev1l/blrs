@@ -175,9 +175,7 @@ impl AuthToken {
         }
         // RFC 7235 section 2.1 allows one or more spaces between the scheme and
         // the token, so only the first space is significant.
-        let bytes = URL_SAFE_NO_PAD
-            .decode(token.trim_start())
-            .map_err(|_| AuthError::BadBase64)?;
+        let bytes = decode_token(token.trim_start()).ok_or(AuthError::BadBase64)?;
         let event: NostrEvent = serde_json::from_slice(&bytes).map_err(|_| AuthError::BadJson)?;
         Ok(Self { event })
     }
@@ -263,6 +261,29 @@ impl AuthToken {
             pubkey: event.pubkey.clone(),
         })
     }
+}
+
+/// Decodes a token in either base64 alphabet, with or without padding.
+///
+/// BUD-11 says Base64url without padding, and that is what this server's own
+/// tests carry. A deployed client does not: Amethyst encodes the event as
+/// standard Base64 **with** padding on purpose, because khatru-based servers
+/// decode with Go's `base64.StdEncoding` and reject the url-safe alphabet as
+/// "invalid base64 token". Both spellings address the same bytes, and the
+/// alphabets differ only in `+/` versus `-_` and in padding, so they are folded
+/// onto the url-safe one here. Nothing is authenticated by the alphabet: the
+/// signature check that runs later is what proves the token.
+fn decode_token(token: &str) -> Option<Vec<u8>> {
+    let folded: String = token
+        .trim_end_matches('=')
+        .chars()
+        .map(|c| match c {
+            '+' => '-',
+            '/' => '_',
+            other => other,
+        })
+        .collect();
+    URL_SAFE_NO_PAD.decode(folded.as_bytes()).ok()
 }
 
 /// Computes the NIP-01 canonical event id.
@@ -489,6 +510,32 @@ mod tests {
             AuthToken::from_authorization_header(&header).unwrap(),
             token(bud_event())
         );
+    }
+
+    #[test]
+    fn from_authorization_header_accepts_standard_base64_with_padding() {
+        // Exactly what Amethyst (quartz) sends: `Base64.encode` is the standard
+        // alphabet *with* padding, chosen for khatru interop rather than for the
+        // BUD-11 draft. Rejecting it made every Amethyst upload a 401.
+        use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE};
+
+        let json = serde_json::to_vec(&bud_event()).unwrap();
+        for encoded in [
+            STANDARD.encode(&json),
+            STANDARD_NO_PAD.encode(&json),
+            URL_SAFE.encode(&json),
+            URL_SAFE_NO_PAD.encode(&json),
+        ] {
+            let header = format!("Nostr {encoded}");
+            assert_eq!(
+                AuthToken::from_authorization_header(&header).unwrap(),
+                token(bud_event()),
+                "failed on {header}"
+            );
+        }
+        // The standard encoder pads whenever the length is not a multiple of
+        // three, which is what the padding branch above is actually for.
+        assert!(STANDARD.encode(&json).contains('='));
     }
 
     #[test]
@@ -930,3 +977,4 @@ mod tests {
         assert_eq!(Action::from_verb("garbage"), None);
     }
 }
+
